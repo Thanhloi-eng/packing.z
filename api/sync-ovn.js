@@ -139,8 +139,8 @@ const OVN_COLUMNS = EXACT_HEADERS.map((excelName, idx) => ({
 const DEFAULT_SUPABASE_URL = "https://plimlhiopeloywyfxdgk.supabase.co";
 const DEFAULT_DRIVE_FILE_ID = "125H4VKxN4ezLDQD_JB4ETeFtmRCxm1aq";
 const SHEET_PASSWORD_HINT = process.env.OVN_SHEET_PASSWORD || "MOLDING@2024";
-const BATCH_SIZE = 300;
-const CONCURRENCY = 4;
+const BATCH_SIZE = 500;
+const CONCURRENCY = 6;
 
 const pad2 = (n) => String(n).padStart(2, "0");
 
@@ -275,14 +275,31 @@ function findOvnSheet(workbook) {
 }
 
 function parseOvnWorkbook(buffer) {
-  const wb = XLSX.read(buffer, {
+  const metaWb = XLSX.read(buffer, {
+    type: "buffer",
+    bookSheets: true,
+    password: SHEET_PASSWORD_HINT
+  });
+  const targetSheet = findOvnSheet(metaWb);
+  let wb = XLSX.read(buffer, {
     type: "buffer",
     raw: true,
     cellDates: false,
+    sheets: targetSheet,
     password: SHEET_PASSWORD_HINT
   });
-  const sheetName = findOvnSheet(wb);
-  const ws = wb.Sheets[sheetName];
+  let sheetName = findOvnSheet(wb);
+  let ws = wb.Sheets[sheetName];
+  if (!ws) {
+    wb = XLSX.read(buffer, {
+      type: "buffer",
+      raw: true,
+      cellDates: false,
+      password: SHEET_PASSWORD_HINT
+    });
+    sheetName = findOvnSheet(wb);
+    ws = wb.Sheets[sheetName];
+  }
   if (!ws) throw new Error(`Sheet "${sheetName}" not found in workbook`);
 
   const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
@@ -401,6 +418,7 @@ function parseOvnWorkbook(buffer) {
 
   return {
     sheetName,
+    batchIso: nowIso,
     sqlRows: Array.from(sqlRowsMap.values()),
     diecutHeaders: excelHeaders.slice(0, Math.min(72, excelHeaders.length)),
     diecutRawRows,
@@ -457,28 +475,28 @@ async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows) {
     );
   }
 
+  async function sendWithSplit(chunk, label) {
+    try {
+      await sendChunk(chunk);
+      upsertedCount += chunk.length;
+    } catch (err) {
+      if (chunk.length > 60) {
+        console.warn(`[sync-ovn] ${label} (${chunk.length} rows) failed, splitting:`, err.message);
+        const mid = Math.floor(chunk.length / 2);
+        await new Promise(r => setTimeout(r, 350));
+        await sendWithSplit(chunk.slice(0, mid), `${label}a`);
+        await sendWithSplit(chunk.slice(mid), `${label}b`);
+      } else {
+        lastError = `${label} (${chunk.length} rows): ${err.message}`;
+        console.error(`[sync-ovn] ${lastError}`);
+      }
+    }
+  }
+
   async function worker() {
     while (cursor < chunks.length) {
       const idx = cursor++;
-      const currentChunk = chunks[idx];
-      try {
-        await sendChunk(currentChunk);
-        upsertedCount += currentChunk.length;
-      } catch (err) {
-        lastError = `Batch ${idx} (${currentChunk.length} rows): ${err.message}`;
-        console.error(`[sync-ovn] Batch ${idx} failed:`, err.message);
-        try {
-          const mid = Math.floor(currentChunk.length / 2);
-          const p1 = currentChunk.slice(0, mid);
-          const p2 = currentChunk.slice(mid);
-          await new Promise(r => setTimeout(r, 500));
-          if (p1.length > 0) { await sendChunk(p1); upsertedCount += p1.length; }
-          if (p2.length > 0) { await sendChunk(p2); upsertedCount += p2.length; }
-        } catch (splitErr) {
-          lastError = `Batch ${idx} split failed: ${splitErr.message}`;
-          console.error(`[sync-ovn] Batch ${idx} split retry failed:`, splitErr.message);
-        }
-      }
+      await sendWithSplit(chunks[idx], `Batch ${idx}`);
     }
   }
 
@@ -499,6 +517,7 @@ async function updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, exist
     rows: parsed.diecutRawRows,
     telemetry: {
       ...parsed.telemetry,
+      ovnBatchUpdatedAt: parsed.batchIso,
       fileSha256,
       physicalInventory
     }
@@ -552,7 +571,9 @@ module.exports = async function handler(req, res) {
       process.env.GOOGLE_DRIVE_FILE_ID ||
       DEFAULT_DRIVE_FILE_ID;
 
+    const tDrive0 = Date.now();
     const fileBuffer = await downloadDriveFile(fileId);
+    const driveMs = Date.now() - tDrive0;
     const fileSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
     const forceSync = String((req.query && req.query.force) || (req.body && req.body.force) || "") === "1";
 
@@ -579,24 +600,47 @@ module.exports = async function handler(req, res) {
       });
     }
 
+    const tParse0 = Date.now();
     const parsed = parseOvnWorkbook(fileBuffer);
+    const parseMs = Date.now() - tParse0;
 
-    // BƯỚC 1: UPSERT TRỌN VẸN TOÀN BỘ DỮ LIỆU SQL (1,000 dòng/batch, 5 luồng song song, cực nhanh ~6-8s)
+    // BƯỚC 1: UPSERT TRỌN VẸN TOÀN BỘ DỮ LIỆU SQL (500 dòng/batch, 6 luồng song song + auto-split)
+    const tUpsert0 = Date.now();
     const totalUpserted = await batchUpsertOvnSchedule(supabaseUrl, serviceKey, parsed.sqlRows);
+    const upsertMs = Date.now() - tUpsert0;
 
-    // BƯỚC 2: CẬP NHẬT SNAPSHOT & TELEMETRY KÈM fileSha256 KHI VÀ CHỈ KHI DỮ LIỆU ĐÃ LƯU XONG HOÀN TOÀN
+    const expectedTotal = parsed.sqlRows.length;
+    const upsertedCount = (totalUpserted && totalUpserted.upsertedCount !== undefined) ? totalUpserted.upsertedCount : totalUpserted;
+    const lastError = (totalUpserted && totalUpserted.lastError) ? totalUpserted.lastError : null;
+
+    if (expectedTotal === 0 || upsertedCount < expectedTotal || lastError) {
+      return res.status(500).json({
+        ok: false,
+        error: lastError || `Incomplete upsert: ${upsertedCount}/${expectedTotal} rows`,
+        totalRowsUpserted: upsertedCount,
+        totalRowsInPlan: expectedTotal,
+        durationMs: Date.now() - startedAt,
+        timings: { driveMs, parseMs, upsertMs }
+      });
+    }
+
+    // BƯỚC 2: CHỈ CẬP NHẬT SNAPSHOT, fileSha256 & ovnBatchUpdatedAt KHI ĐỦ 100% ĐƠN ĐÃ LƯU XONG HOÀN TOÀN
+    const tSnap0 = Date.now();
     await updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, existingTelemetry, fileSha256);
+    const snapMs = Date.now() - tSnap0;
 
     return res.status(200).json({
       ok: true,
       fileName: "Ovn Pro Schedule.xlsb",
       sheetName: parsed.sheetName,
-      totalRowsUpserted: (totalUpserted && totalUpserted.upsertedCount !== undefined) ? totalUpserted.upsertedCount : totalUpserted,
-      lastError: (totalUpserted && totalUpserted.lastError) ? totalUpserted.lastError : null,
-      totalRowsInPlan: parsed.sqlRows.length,
+      totalRowsUpserted: upsertedCount,
+      lastError: null,
+      totalRowsInPlan: expectedTotal,
       diecutSnapshotRows: parsed.diecutRawRows.length,
+      ovnBatchUpdatedAt: parsed.batchIso,
       latestFloorScan: parsed.telemetry.latestFloorScan,
-      durationMs: Date.now() - startedAt
+      durationMs: Date.now() - startedAt,
+      timings: { driveMs, parseMs, upsertMs, snapMs }
     });
   } catch (err) {
     console.error("[sync-ovn] Error:", err);
