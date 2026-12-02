@@ -141,6 +141,19 @@ const DEFAULT_DRIVE_FILE_ID = "125H4VKxN4ezLDQD_JB4ETeFtmRCxm1aq";
 const SHEET_PASSWORD_HINT = process.env.OVN_SHEET_PASSWORD || "MOLDING@2024";
 const BATCH_SIZE = 500;
 const CONCURRENCY = 6;
+const TIME_BUDGET_MS = 38000;
+
+function computeRowDigest(sqlObj) {
+  const h = crypto.createHash("md5");
+  h.update(String(sqlObj.pro_order || ""));
+  for (const colDef of OVN_COLUMNS) {
+    if (colDef.sqlName === "pro_order") continue;
+    const v = sqlObj[colDef.sqlName];
+    h.update("|");
+    if (v !== null && v !== undefined) h.update(String(v));
+  }
+  return h.digest("base64").slice(0, 10);
+}
 
 const pad2 = (n) => String(n).padStart(2, "0");
 
@@ -416,10 +429,20 @@ function parseOvnWorkbook(buffer) {
     }
   }
 
+  const sqlRowsArr = Array.from(sqlRowsMap.values());
+  const newHashes = {};
+  const activeProOrders = [];
+  for (const row of sqlRowsArr) {
+    activeProOrders.push(row.pro_order);
+    newHashes[row.pro_order] = computeRowDigest(row);
+  }
+
   return {
     sheetName,
     batchIso: nowIso,
-    sqlRows: Array.from(sqlRowsMap.values()),
+    sqlRows: sqlRowsArr,
+    newHashes,
+    activeProOrders,
     diecutHeaders: excelHeaders.slice(0, Math.min(72, excelHeaders.length)),
     diecutRawRows,
     telemetry: {
@@ -454,7 +477,10 @@ async function supabaseRequest(url, serviceKey, method, bodyObj, preferHeader) {
   return text ? JSON.parse(text) : null;
 }
 
-async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows) {
+async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows, startedAt) {
+  if (!rows || rows.length === 0) {
+    return { upsertedCount: 0, succeededPros: new Set(), lastError: null, hitTimeBudget: false };
+  }
   const chunks = [];
   for (let i = 0; i < rows.length; i += BATCH_SIZE) {
     chunks.push(rows.slice(i, i + BATCH_SIZE));
@@ -464,6 +490,8 @@ async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows) {
   let cursor = 0;
   let upsertedCount = 0;
   let lastError = null;
+  let hitTimeBudget = false;
+  const succeededPros = new Set();
 
   async function sendChunk(chunk) {
     await supabaseRequest(
@@ -479,8 +507,9 @@ async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows) {
     try {
       await sendChunk(chunk);
       upsertedCount += chunk.length;
+      for (const r of chunk) succeededPros.add(r.pro_order);
     } catch (err) {
-      if (chunk.length > 60) {
+      if (chunk.length > 60 && (!startedAt || Date.now() - startedAt < TIME_BUDGET_MS)) {
         console.warn(`[sync-ovn] ${label} (${chunk.length} rows) failed, splitting:`, err.message);
         const mid = Math.floor(chunk.length / 2);
         await new Promise(r => setTimeout(r, 350));
@@ -495,41 +524,103 @@ async function batchUpsertOvnSchedule(supabaseUrl, serviceKey, rows) {
 
   async function worker() {
     while (cursor < chunks.length) {
+      if (startedAt && Date.now() - startedAt > TIME_BUDGET_MS) {
+        hitTimeBudget = true;
+        break;
+      }
       const idx = cursor++;
       await sendWithSplit(chunks[idx], `Batch ${idx}`);
     }
   }
 
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, worker));
-  return { upsertedCount, lastError };
+  return { upsertedCount, succeededPros, lastError, hitTimeBudget };
 }
-async function updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, existingTelemetry, fileSha256) {
-  const physicalInventory =
-    (existingTelemetry && existingTelemetry.physicalInventory) ? existingTelemetry.physicalInventory : {};
 
-  const nowIso = new Date().toISOString();
-  const payload = {
-    id: "latest",
-    source_name: "Ovn Pro Schedule.xlsb",
-    last_sync: nowIso,
-    updated_at: nowIso,
-    headers: parsed.diecutHeaders,
-    rows: parsed.diecutRawRows,
-    telemetry: {
-      ...parsed.telemetry,
-      ovnBatchUpdatedAt: parsed.batchIso,
-      fileSha256,
-      physicalInventory
+async function deleteObsoleteOvnRows(supabaseUrl, serviceKey, deletedPros, startedAt) {
+  if (!deletedPros || deletedPros.length === 0) return new Set();
+  const deletedSet = new Set();
+  const DEL_BATCH = 80;
+  for (let i = 0; i < deletedPros.length; i += DEL_BATCH) {
+    if (startedAt && Date.now() - startedAt > TIME_BUDGET_MS + 4000) break;
+    const slice = deletedPros.slice(i, i + DEL_BATCH);
+    const inVal = slice.map((p) => `"${String(p).replace(/"/g, '\\"')}"`).join(",");
+    try {
+      await supabaseRequest(
+        `${supabaseUrl}/rest/v1/ovn_schedule?pro_order=in.(${encodeURIComponent(inVal)})`,
+        serviceKey,
+        "DELETE",
+        undefined,
+        "return=minimal"
+      );
+      for (const p of slice) deletedSet.add(p);
+    } catch (err) {
+      console.warn("[sync-ovn] Delete batch failed:", err.message);
+      break;
     }
-  };
+  }
+  return deletedSet;
+}
 
+async function upsertSyncRow(supabaseUrl, serviceKey, rowObj) {
   await supabaseRequest(
     `${supabaseUrl}/rest/v1/europlan_sync?on_conflict=id`,
     serviceKey,
     "POST",
-    [payload],
+    [rowObj],
     "resolution=merge-duplicates,return=minimal"
   );
+}
+
+async function updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, existingTelemetry, fileSha256, startedAt) {
+  const nowIso = new Date().toISOString();
+
+  // 1. Ghi row chuyên biệt "ovn_latest" (<0.4s, không bị app cũ ghi đè!)
+  await upsertSyncRow(supabaseUrl, serviceKey, {
+    id: "ovn_latest",
+    source_name: "Ovn Pro Schedule.xlsb",
+    last_sync: nowIso,
+    updated_at: nowIso,
+    headers: [],
+    rows: [],
+    telemetry: {
+      ...parsed.telemetry,
+      ovnBatchUpdatedAt: parsed.batchIso,
+      fileSha256,
+      activeProOrders: parsed.activeProOrders
+    }
+  });
+
+  // 2. Cập nhật row "latest" (giữ nguyên inventory/notes/urgent mới nhất nếu còn đủ thời gian)
+  if (!startedAt || Date.now() - startedAt < 46000) {
+    let freshTel = existingTelemetry || {};
+    try {
+      const latestCheck = await supabaseRequest(
+        `${supabaseUrl}/rest/v1/europlan_sync?id=eq.latest&select=telemetry`,
+        serviceKey,
+        "GET"
+      );
+      if (latestCheck && latestCheck[0] && latestCheck[0].telemetry) {
+        freshTel = latestCheck[0].telemetry;
+      }
+    } catch (_) {}
+
+    await upsertSyncRow(supabaseUrl, serviceKey, {
+      id: "latest",
+      source_name: "Ovn Pro Schedule.xlsb",
+      last_sync: nowIso,
+      updated_at: nowIso,
+      headers: parsed.diecutHeaders,
+      rows: parsed.diecutRawRows,
+      telemetry: {
+        ...freshTel,
+        ...parsed.telemetry,
+        ovnBatchUpdatedAt: parsed.batchIso,
+        fileSha256,
+        physicalInventory: freshTel.physicalInventory || {}
+      }
+    });
+  }
 }
 
 function isAuthorized(req) {
@@ -576,26 +667,34 @@ module.exports = async function handler(req, res) {
     const driveMs = Date.now() - tDrive0;
     const fileSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
     const forceSync = String((req.query && req.query.force) || (req.body && req.body.force) || "") === "1";
+    const fullSync = String((req.query && req.query.full) || (req.body && req.body.full) || "") === "1";
 
+    let ovnLatestTel = {};
     let existingTelemetry = {};
+    let oldHashes = {};
     try {
-      const existing = await supabaseRequest(
-        `${supabaseUrl}/rest/v1/europlan_sync?id=eq.latest&select=telemetry`,
+      const metaRows = await supabaseRequest(
+        `${supabaseUrl}/rest/v1/europlan_sync?id=in.(ovn_latest,ovn_hashes,latest)&select=id,telemetry`,
         serviceKey,
         "GET"
       );
-      if (existing && existing[0] && existing[0].telemetry) {
-        existingTelemetry = existing[0].telemetry;
+      if (Array.isArray(metaRows)) {
+        for (const row of metaRows) {
+          if (row.id === "ovn_latest" && row.telemetry) ovnLatestTel = row.telemetry;
+          if (row.id === "latest" && row.telemetry) existingTelemetry = row.telemetry;
+          if (row.id === "ovn_hashes" && row.telemetry && row.telemetry.hashes) oldHashes = row.telemetry.hashes;
+        }
       }
     } catch (_) {}
 
-    if (!forceSync && existingTelemetry.fileSha256 === fileSha256) {
+    if (!forceSync && !fullSync && ovnLatestTel.fileSha256 === fileSha256) {
       return res.status(200).json({
         ok: true,
         skipped: true,
         reason: "Excel file unchanged (SHA-256 match) - avoided redundant DB write.",
         fileSha256,
-        latestFloorScan: existingTelemetry.latestFloorScan || null,
+        totalRowsInPlan: ovnLatestTel.totalOvnRows || null,
+        latestFloorScan: ovnLatestTel.latestFloorScan || null,
         durationMs: Date.now() - startedAt
       });
     }
@@ -604,38 +703,88 @@ module.exports = async function handler(req, res) {
     const parsed = parseOvnWorkbook(fileBuffer);
     const parseMs = Date.now() - tParse0;
 
-    // BƯỚC 1: UPSERT TRỌN VẸN TOÀN BỘ DỮ LIỆU SQL (500 dòng/batch, 6 luồng song song + auto-split)
+    // Delta: chỉ nạp các dòng MỚI hoặc THAY ĐỔI so với ovn_hashes (trừ khi ?full=1)
+    const dirtyRows = [];
+    for (const row of parsed.sqlRows) {
+      const pro = row.pro_order;
+      if (fullSync || oldHashes[pro] !== parsed.newHashes[pro]) {
+        dirtyRows.push(row);
+      }
+    }
+    const deletedPros = Object.keys(oldHashes).filter(
+      (p) => !Object.prototype.hasOwnProperty.call(parsed.newHashes, p)
+    );
+
+    // BƯỚC 1: UPSERT CÁC DÒNG THAY ĐỔI TRONG GIỚI HẠN TIME BUDGET 38 GIÂY (không bao giờ timeout 60s)
     const tUpsert0 = Date.now();
-    const totalUpserted = await batchUpsertOvnSchedule(supabaseUrl, serviceKey, parsed.sqlRows);
+    const upsertRes = await batchUpsertOvnSchedule(supabaseUrl, serviceKey, dirtyRows, startedAt);
+    const deletedDone = await deleteObsoleteOvnRows(supabaseUrl, serviceKey, deletedPros, startedAt);
     const upsertMs = Date.now() - tUpsert0;
 
-    const expectedTotal = parsed.sqlRows.length;
-    const upsertedCount = (totalUpserted && totalUpserted.upsertedCount !== undefined) ? totalUpserted.upsertedCount : totalUpserted;
-    const lastError = (totalUpserted && totalUpserted.lastError) ? totalUpserted.lastError : null;
+    // Cập nhật ovn_hashes cho những dòng đã ghi thành công (kể cả khi chỉ kịp ghi 1 phần)
+    const nextHashes = { ...oldHashes };
+    for (const delPro of deletedDone) {
+      delete nextHashes[delPro];
+    }
+    for (const pro of upsertRes.succeededPros) {
+      nextHashes[pro] = parsed.newHashes[pro];
+    }
+    // Giữ hash cho những dòng vốn không đổi
+    for (const pro of parsed.activeProOrders) {
+      if (oldHashes[pro] === parsed.newHashes[pro]) {
+        nextHashes[pro] = parsed.newHashes[pro];
+      }
+    }
 
-    if (expectedTotal === 0 || upsertedCount < expectedTotal || lastError) {
-      return res.status(500).json({
-        ok: false,
-        error: lastError || `Incomplete upsert: ${upsertedCount}/${expectedTotal} rows`,
-        totalRowsUpserted: upsertedCount,
-        totalRowsInPlan: expectedTotal,
+    // Đếm xem còn dòng nào chưa kịp khớp hash không
+    let remainingDirty = 0;
+    for (const pro of parsed.activeProOrders) {
+      if (nextHashes[pro] !== parsed.newHashes[pro]) remainingDirty++;
+    }
+
+    try {
+      await upsertSyncRow(supabaseUrl, serviceKey, {
+        id: "ovn_hashes",
+        source_name: "Ovn Pro Schedule.xlsb",
+        last_sync: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        headers: [],
+        rows: [],
+        telemetry: { hashes: nextHashes, totalActive: parsed.activeProOrders.length }
+      });
+    } catch (hashErr) {
+      console.warn("[sync-ovn] Save ovn_hashes warning:", hashErr.message);
+    }
+
+    if (remainingDirty > 0 || upsertRes.hitTimeBudget || upsertRes.lastError) {
+      return res.status(200).json({
+        ok: true,
+        partial: true,
+        remaining: remainingDirty,
+        error: upsertRes.lastError || null,
+        totalRowsUpserted: upsertRes.upsertedCount,
+        dirtyCount: dirtyRows.length,
+        totalRowsInPlan: parsed.sqlRows.length,
         durationMs: Date.now() - startedAt,
         timings: { driveMs, parseMs, upsertMs }
       });
     }
 
-    // BƯỚC 2: CHỈ CẬP NHẬT SNAPSHOT, fileSha256 & ovnBatchUpdatedAt KHI ĐỦ 100% ĐƠN ĐÃ LƯU XONG HOÀN TOÀN
+    // BƯỚC 2: CHỈ ĐÓNG DẤU ovn_latest & fileSha256 KHI 100% ĐƠN ĐÃ ĐỒNG BỘ XONG
     const tSnap0 = Date.now();
-    await updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, existingTelemetry, fileSha256);
+    await updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, existingTelemetry, fileSha256, startedAt);
     const snapMs = Date.now() - tSnap0;
 
     return res.status(200).json({
       ok: true,
+      partial: false,
       fileName: "Ovn Pro Schedule.xlsb",
       sheetName: parsed.sheetName,
-      totalRowsUpserted: upsertedCount,
+      totalRowsUpserted: upsertRes.upsertedCount,
+      dirtyCount: dirtyRows.length,
+      deletedCount: deletedDone.size,
       lastError: null,
-      totalRowsInPlan: expectedTotal,
+      totalRowsInPlan: parsed.sqlRows.length,
       diecutSnapshotRows: parsed.diecutRawRows.length,
       ovnBatchUpdatedAt: parsed.batchIso,
       latestFloorScan: parsed.telemetry.latestFloorScan,
