@@ -591,8 +591,8 @@ async function updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, exist
     }
   });
 
-  // 2. Cập nhật row "latest" (giữ nguyên inventory/notes/urgent mới nhất nếu còn đủ thời gian)
-  if (!startedAt || Date.now() - startedAt < 46000) {
+  // 2. Cập nhật metadata trên row "latest" (<0.4s, không ghi lại mảng rows 5MB gây chậm 9 giây trừ khi ?full=1)
+  if (!startedAt || Date.now() - startedAt < 50000) {
     let freshTel = existingTelemetry || {};
     try {
       const latestCheck = await supabaseRequest(
@@ -605,21 +605,24 @@ async function updateEuroplanSyncSnapshot(supabaseUrl, serviceKey, parsed, exist
       }
     } catch (_) {}
 
-    await upsertSyncRow(supabaseUrl, serviceKey, {
-      id: "latest",
-      source_name: "Ovn Pro Schedule.xlsb",
-      last_sync: nowIso,
-      updated_at: nowIso,
-      headers: parsed.diecutHeaders,
-      rows: parsed.diecutRawRows,
-      telemetry: {
-        ...freshTel,
-        ...parsed.telemetry,
-        ovnBatchUpdatedAt: parsed.batchIso,
-        fileSha256,
-        physicalInventory: freshTel.physicalInventory || {}
-      }
-    });
+    await supabaseRequest(
+      `${supabaseUrl}/rest/v1/europlan_sync?id=eq.latest`,
+      serviceKey,
+      "PATCH",
+      {
+        source_name: "Ovn Pro Schedule.xlsb",
+        last_sync: nowIso,
+        updated_at: nowIso,
+        telemetry: {
+          ...freshTel,
+          ...parsed.telemetry,
+          ovnBatchUpdatedAt: parsed.batchIso,
+          fileSha256,
+          physicalInventory: freshTel.physicalInventory || {}
+        }
+      },
+      "return=minimal"
+    );
   }
 }
 
@@ -756,7 +759,7 @@ module.exports = async function handler(req, res) {
       console.warn("[sync-ovn] Save ovn_hashes warning:", hashErr.message);
     }
 
-    if (remainingDirty > 0 || upsertRes.hitTimeBudget || upsertRes.lastError) {
+    if (remainingDirty > 0 || upsertRes.lastError) {
       return res.status(200).json({
         ok: true,
         partial: true,
