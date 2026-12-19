@@ -137,6 +137,7 @@ const OVN_COLUMNS = EXACT_HEADERS.map((excelName, idx) => ({
 }));
 
 const DEFAULT_SUPABASE_URL = "https://plimlhiopeloywyfxdgk.supabase.co";
+const DEFAULT_D1_URL = "https://europlan-d1.thanhloi14041998.workers.dev";
 const DEFAULT_DRIVE_FILE_ID = "125H4VKxN4ezLDQD_JB4ETeFtmRCxm1aq";
 const SHEET_PASSWORD_HINT = process.env.OVN_SHEET_PASSWORD || "MOLDING@2024";
 const BATCH_SIZE = 500;
@@ -639,6 +640,154 @@ function isAuthorized(req) {
   return false;
 }
 
+function sqlCellToExcelValue(val, sqlType) {
+  if (val === null || val === undefined || val === "") return "";
+  if (sqlType === "DATE" && typeof val === "string") {
+    const m = val.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return 25569 + Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000;
+  }
+  if (sqlType === "TIMESTAMPTZ" && typeof val === "string") {
+    const ms = Date.parse(val);
+    if (!Number.isNaN(ms)) return 25569 + (ms + 7 * 3600000) / 86400000;
+  }
+  return val;
+}
+
+async function d1Request(url, method, bodyObj, syncSecret) {
+  const headers = { "Content-Type": "application/json" };
+  if (syncSecret) headers["x-sync-secret"] = syncSecret;
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`D1 ${method} ${resp.status}: ${errText.slice(0, 300)}`);
+  }
+  const text = await resp.text();
+  return text ? JSON.parse(text) : null;
+}
+
+async function syncOvnToCloudflareD1({ d1Url, d1Secret, fileId, forceSync, fullSync, startedAt }) {
+  const tDrive0 = Date.now();
+  const fileBuffer = await downloadDriveFile(fileId);
+  const driveMs = Date.now() - tDrive0;
+  const fileSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+
+  let ovnLatestTel = {};
+  let existingLatestTel = {};
+  try {
+    const metaRows = await d1Request(
+      `${d1Url}/rest/v1/europlan_sync?id=in.(ovn_latest,latest)&select=id,telemetry`,
+      "GET",
+      undefined,
+      d1Secret
+    );
+    if (Array.isArray(metaRows)) {
+      for (const row of metaRows) {
+        if (row.id === "ovn_latest" && row.telemetry) ovnLatestTel = row.telemetry;
+        if (row.id === "latest" && row.telemetry) existingLatestTel = row.telemetry;
+      }
+    }
+  } catch (_) {}
+
+  if (!forceSync && !fullSync && ovnLatestTel.fileSha256 === fileSha256) {
+    return {
+      ok: true,
+      backend: "cloudflare-d1",
+      skipped: true,
+      reason: "Excel file unchanged (SHA-256 match) - avoided redundant D1 write.",
+      fileSha256,
+      totalRowsInPlan: ovnLatestTel.totalOvnRows || null,
+      latestFloorScan: ovnLatestTel.latestFloorScan || null,
+      durationMs: Date.now() - startedAt
+    };
+  }
+
+  const tParse0 = Date.now();
+  const parsed = parseOvnWorkbook(fileBuffer);
+  const parseMs = Date.now() - tParse0;
+
+  const rawRows = parsed.sqlRows.map(obj =>
+    OVN_COLUMNS.map(c => sqlCellToExcelValue(obj[c.sqlName], c.sqlType))
+  );
+
+  const CHUNK_SIZE = 400;
+  const chunks = [];
+  for (let i = 0; i < rawRows.length; i += CHUNK_SIZE) {
+    chunks.push(rawRows.slice(i, i + CHUNK_SIZE));
+  }
+
+  const nowIso = new Date().toISOString();
+  const tUpsert0 = Date.now();
+  let cursor = 0;
+  const sendWorker = async () => {
+    while (cursor < chunks.length) {
+      const idx = cursor++;
+      const payload = { chunk_idx: idx, rows: chunks[idx], updated_at: nowIso };
+      if (idx === chunks.length - 1) payload.trimAfter = chunks.length;
+      await d1Request(`${d1Url}/api/ovn-chunks`, "POST", payload, d1Secret);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, chunks.length || 1) }, sendWorker));
+  const upsertMs = Date.now() - tUpsert0;
+
+  const tSnap0 = Date.now();
+  await d1Request(
+    `${d1Url}/rest/v1/europlan_sync`,
+    "POST",
+    [
+      {
+        id: "ovn_latest",
+        source_name: "Ovn Pro Schedule.xlsb",
+        last_sync: nowIso,
+        updated_at: nowIso,
+        telemetry: {
+          ...parsed.telemetry,
+          headers: EXACT_HEADERS,
+          totalChunks: chunks.length,
+          ovnBatchUpdatedAt: parsed.batchIso,
+          fileSha256,
+          activeProOrders: parsed.activeProOrders
+        }
+      },
+      {
+        id: "latest",
+        source_name: "Ovn Pro Schedule.xlsb",
+        last_sync: nowIso,
+        updated_at: nowIso,
+        telemetry: {
+          ...existingLatestTel,
+          ...parsed.telemetry,
+          ovnBatchUpdatedAt: parsed.batchIso,
+          fileSha256,
+          physicalInventory: existingLatestTel.physicalInventory || {}
+        }
+      }
+    ],
+    d1Secret
+  );
+  const snapMs = Date.now() - tSnap0;
+
+  return {
+    ok: true,
+    backend: "cloudflare-d1",
+    partial: false,
+    fileName: "Ovn Pro Schedule.xlsb",
+    sheetName: parsed.sheetName,
+    totalChunks: chunks.length,
+    totalRowsUpserted: rawRows.length,
+    lastError: null,
+    totalRowsInPlan: rawRows.length,
+    diecutSnapshotRows: parsed.diecutRawRows.length,
+    ovnBatchUpdatedAt: parsed.batchIso,
+    latestFloorScan: parsed.telemetry.latestFloorScan,
+    durationMs: Date.now() - startedAt,
+    timings: { driveMs, parseMs, upsertMs, snapMs }
+  };
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -648,6 +797,27 @@ module.exports = async function handler(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ ok: false, error: "Unauthorized" });
 
   const startedAt = Date.now();
+  const fileId =
+    (req.body && req.body.fileId) ||
+    (req.query && req.query.fileId) ||
+    process.env.GOOGLE_DRIVE_FILE_ID ||
+    DEFAULT_DRIVE_FILE_ID;
+  const forceSync = String((req.query && req.query.force) || (req.body && req.body.force) || "") === "1";
+  const fullSync = String((req.query && req.query.full) || (req.body && req.body.full) || "") === "1";
+
+  const useSupabase = String(process.env.SYNC_BACKEND || "").toLowerCase() === "supabase";
+  if (!useSupabase) {
+    try {
+      const d1Url = (process.env.D1_WORKER_URL || DEFAULT_D1_URL).replace(/\/+$/, "");
+      const d1Secret = process.env.D1_SYNC_SECRET || "";
+      const result = await syncOvnToCloudflareD1({ d1Url, d1Secret, fileId, forceSync, fullSync, startedAt });
+      return res.status(200).json(result);
+    } catch (err) {
+      console.error("[sync-ovn D1] Error:", err);
+      return res.status(500).json({ ok: false, error: err.message || String(err), durationMs: Date.now() - startedAt });
+    }
+  }
+
   const supabaseUrl = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY;
 
@@ -659,18 +829,11 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    const fileId =
-      (req.body && req.body.fileId) ||
-      (req.query && req.query.fileId) ||
-      process.env.GOOGLE_DRIVE_FILE_ID ||
-      DEFAULT_DRIVE_FILE_ID;
 
     const tDrive0 = Date.now();
     const fileBuffer = await downloadDriveFile(fileId);
     const driveMs = Date.now() - tDrive0;
     const fileSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
-    const forceSync = String((req.query && req.query.force) || (req.body && req.body.force) || "") === "1";
-    const fullSync = String((req.query && req.query.full) || (req.body && req.body.full) || "") === "1";
 
     let ovnLatestTel = {};
     let existingTelemetry = {};
